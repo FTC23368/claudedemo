@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Particle Galaxy 3D</title>
+<style>
+  * { margin: 0; padding: 0; }
+  body { background: #000; overflow: hidden; cursor: crosshair; }
+  canvas { display: block; }
+  #info {
+    position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+    color: rgba(255,255,255,0.35); font: 13px monospace; pointer-events: none;
+    text-align: center; letter-spacing: 0.5px;
+  }
+</style>
+</head>
+<body>
+<div id="info">drag to orbit · scroll to zoom · click to burst · hold shift for slow-mo</div>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.163.0/build/three.module.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.163.0/examples/jsm/" } }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+// --- Setup ---
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.1, 2000);
+camera.position.set(0, 30, 80);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.2;
+document.body.appendChild(renderer.domElement);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.05;
+controls.autoRotate = true;
+controls.autoRotateSpeed = 0.4;
+controls.maxDistance = 250;
+controls.minDistance = 10;
+
+// --- Bloom ---
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 1.5, 0.6, 0.2);
+composer.addPass(bloom);
+
+// --- Constants ---
+const PARTICLE_COUNT = 3000;
+const BURST_COUNT = 120;
+const CONNECTION_DISTANCE = 6;
+const SPIRAL_ARMS = 4;
+
+// --- Particle System ---
+const positions = new Float32Array(PARTICLE_COUNT * 3);
+const colors = new Float32Array(PARTICLE_COUNT * 3);
+const sizes = new Float32Array(PARTICLE_COUNT);
+const velocities = new Float32Array(PARTICLE_COUNT * 3);
+const lifetimes = new Float32Array(PARTICLE_COUNT);
+const maxLifetimes = new Float32Array(PARTICLE_COUNT);
+const particleType = new Uint8Array(PARTICLE_COUNT); // 0=galaxy, 1=burst
+
+function hsl2rgb(h, s, l) {
+  h = ((h % 360) + 360) % 360;
+  s /= 100; l /= 100;
+  const a = s * Math.min(l, 1 - l);
+  const f = n => { const k = (n + h / 30) % 12; return l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)); };
+  return [f(0), f(8), f(4)];
+}
+
+function initParticle(i, burst = false, origin = null) {
+  const i3 = i * 3;
+  particleType[i] = burst ? 1 : 0;
+
+  if (burst && origin) {
+    positions[i3] = origin.x;
+    positions[i3 + 1] = origin.y;
+    positions[i3 + 2] = origin.z;
+    const dir = new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize();
+    const speed = 0.3 + Math.random() * 1.2;
+    velocities[i3] = dir.x * speed;
+    velocities[i3 + 1] = dir.y * speed;
+    velocities[i3 + 2] = dir.z * speed;
+    lifetimes[i] = maxLifetimes[i] = 60 + Math.random() * 80;
+    sizes[i] = 0.3 + Math.random() * 0.6;
+  } else {
+    // Spiral galaxy distribution
+    const arm = Math.floor(Math.random() * SPIRAL_ARMS);
+    const armAngle = (arm / SPIRAL_ARMS) * Math.PI * 2;
+    const dist = 2 + Math.random() * 45;
+    const spiralAngle = armAngle + dist * 0.12 + (Math.random() - 0.5) * 0.8;
+    const spread = (Math.random() - 0.5) * (3 + dist * 0.15);
+
+    positions[i3] = Math.cos(spiralAngle) * dist + (Math.random() - 0.5) * spread;
+    positions[i3 + 1] = (Math.random() - 0.5) * (2 + dist * 0.08);
+    positions[i3 + 2] = Math.sin(spiralAngle) * dist + (Math.random() - 0.5) * spread;
+
+    // Orbital velocity (tangential)
+    const speed = 0.008 + 0.04 / (1 + dist * 0.05);
+    const tangent = new THREE.Vector3(-Math.sin(spiralAngle), 0, Math.cos(spiralAngle));
+    velocities[i3] = tangent.x * speed + (Math.random() - 0.5) * 0.002;
+    velocities[i3 + 1] = (Math.random() - 0.5) * 0.001;
+    velocities[i3 + 2] = tangent.z * speed + (Math.random() - 0.5) * 0.002;
+
+    lifetimes[i] = maxLifetimes[i] = 500 + Math.random() * 800;
+    sizes[i] = 0.15 + Math.random() * 0.5;
+  }
+}
+
+// Initialize all particles
+for (let i = 0; i < PARTICLE_COUNT; i++) {
+  initParticle(i);
+  lifetimes[i] = Math.random() * maxLifetimes[i]; // stagger
+}
+
+// --- Point sprite texture ---
+function createSpriteTexture() {
+  const size = 64;
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  const ctx = c.getContext('2d');
+  const grad = ctx.createRadialGradient(size/2, size/2, 0, size/2, size/2, size/2);
+  grad.addColorStop(0, 'rgba(255,255,255,1)');
+  grad.addColorStop(0.15, 'rgba(255,255,255,0.8)');
+  grad.addColorStop(0.4, 'rgba(255,255,255,0.2)');
+  grad.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+  return new THREE.CanvasTexture(c);
+}
+
+const geometry = new THREE.BufferGeometry();
+geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+geometry.setAttribute('size', new THREE.BufferAttribute(sizes, 1));
+
+const material = new THREE.ShaderMaterial({
+  uniforms: {
+    pointTexture: { value: createSpriteTexture() },
+  },
+  vertexShader: `
+    attribute float size;
+    varying vec3 vColor;
+    void main() {
+      vColor = color;
+      vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+      gl_PointSize = size * (300.0 / -mvPosition.z);
+      gl_Position = projectionMatrix * mvPosition;
+    }
+  `,
+  fragmentShader: `
+    uniform sampler2D pointTexture;
+    varying vec3 vColor;
+    void main() {
+      vec4 tex = texture2D(pointTexture, gl_PointCoord);
+      if (tex.a < 0.01) discard;
+      gl_FragColor = vec4(vColor * 1.5, tex.a);
+    }
+  `,
+  blending: THREE.AdditiveBlending,
+  depthWrite: false,
+  transparent: true,
+  vertexColors: true,
+});
+
+const points = new THREE.Points(geometry, material);
+scene.add(points);
+
+// --- Connection lines ---
+const MAX_LINES = 2000;
+const linePositions = new Float32Array(MAX_LINES * 6);
+const lineColors = new Float32Array(MAX_LINES * 6);
+const lineGeometry = new THREE.BufferGeometry();
+lineGeometry.setAttribute('position', new THREE.BufferAttribute(linePositions, 3));
+lineGeometry.setAttribute('color', new THREE.BufferAttribute(lineColors, 3));
+lineGeometry.setDrawRange(0, 0);
+
+const lineMaterial = new THREE.LineBasicMaterial({
+  vertexColors: true,
+  blending: THREE.AdditiveBlending,
+  transparent: true,
+  opacity: 0.3,
+  depthWrite: false,
+});
+const lines = new THREE.LineSegments(lineGeometry, lineMaterial);
+scene.add(lines);
+
+// --- Core glow ---
+const coreGeo = new THREE.SphereGeometry(1.5, 32, 32);
+const coreMat = new THREE.MeshBasicMaterial({ color: 0xffeedd, transparent: true, opacity: 0.3 });
+const core = new THREE.Mesh(coreGeo, coreMat);
+scene.add(core);
+
+const coreLight = new THREE.PointLight(0xffeedd, 2, 60);
+scene.add(coreLight);
+
+// --- Background stars ---
+const starCount = 5000;
+const starGeo = new THREE.BufferGeometry();
+const starPos = new Float32Array(starCount * 3);
+const starCol = new Float32Array(starCount * 3);
+for (let i = 0; i < starCount; i++) {
+  const i3 = i * 3;
+  const dir = new THREE.Vector3(Math.random()-0.5, Math.random()-0.5, Math.random()-0.5).normalize();
+  dir.multiplyScalar(300 + Math.random() * 700);
+  starPos[i3] = dir.x; starPos[i3+1] = dir.y; starPos[i3+2] = dir.z;
+  const b = 0.3 + Math.random() * 0.7;
+  starCol[i3] = b; starCol[i3+1] = b; starCol[i3+2] = b * (0.8 + Math.random() * 0.2);
+}
+starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
+starGeo.setAttribute('color', new THREE.BufferAttribute(starCol, 3));
+const starMat = new THREE.PointsMaterial({ size: 0.5, vertexColors: true, transparent: true, opacity: 0.8, depthWrite: false });
+scene.add(new THREE.Points(starGeo, starMat));
+
+// --- Dust ring (subtle nebula) ---
+const dustCount = 800;
+const dustGeo = new THREE.BufferGeometry();
+const dustPos = new Float32Array(dustCount * 3);
+const dustCol = new Float32Array(dustCount * 3);
+for (let i = 0; i < dustCount; i++) {
+  const i3 = i * 3;
+  const angle = Math.random() * Math.PI * 2;
+  const r = 10 + Math.random() * 35;
+  dustPos[i3] = Math.cos(angle) * r + (Math.random()-0.5) * 8;
+  dustPos[i3+1] = (Math.random()-0.5) * 3;
+  dustPos[i3+2] = Math.sin(angle) * r + (Math.random()-0.5) * 8;
+  const [cr,cg,cb] = hsl2rgb(220 + angle * 20, 60, 30);
+  dustCol[i3] = cr; dustCol[i3+1] = cg; dustCol[i3+2] = cb;
+}
+dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPos, 3));
+dustGeo.setAttribute('color', new THREE.BufferAttribute(dustCol, 3));
+const dustMat = new THREE.PointsMaterial({ size: 2.5, vertexColors: true, transparent: true, opacity: 0.08, blending: THREE.AdditiveBlending, depthWrite: false });
+const dustCloud = new THREE.Points(dustGeo, dustMat);
+scene.add(dustCloud);
+
+// --- Interaction ---
+const raycaster = new THREE.Raycaster();
+const mouse = new THREE.Vector2();
+let burstQueue = [];
+let slowMo = false;
+
+addEventListener('mousemove', e => {
+  mouse.x = (e.clientX / innerWidth) * 2 - 1;
+  mouse.y = -(e.clientY / innerHeight) * 2 + 1;
+});
+
+addEventListener('click', e => {
+  raycaster.setFromCamera(mouse, camera);
+  const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+  const hit = new THREE.Vector3();
+  raycaster.ray.intersectPlane(plane, hit);
+  if (hit) burstQueue.push(hit.clone());
+});
+
+addEventListener('keydown', e => { if (e.key === 'Shift') slowMo = true; });
+addEventListener('keyup', e => { if (e.key === 'Shift') slowMo = false; });
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  composer.setSize(innerWidth, innerHeight);
+});
+
+// --- Animation ---
+let time = 0;
+const clock = new THREE.Clock();
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = clock.getDelta();
+  const speed = slowMo ? 0.15 : 1.0;
+  time += dt * speed;
+
+  // Handle bursts
+  while (burstQueue.length > 0) {
+    const origin = burstQueue.pop();
+    let placed = 0;
+    for (let i = 0; i < PARTICLE_COUNT && placed < BURST_COUNT; i++) {
+      if (particleType[i] === 0 && lifetimes[i] < 20) {
+        initParticle(i, true, origin);
+        placed++;
+      }
+    }
+    // Force-recycle if not enough dying particles
+    if (placed < BURST_COUNT) {
+      for (let i = 0; i < PARTICLE_COUNT && placed < BURST_COUNT; i++) {
+        if (particleType[i] === 0) {
+          initParticle(i, true, origin);
+          placed++;
+        }
+      }
+    }
+  }
+
+  // Update particles
+  for (let i = 0; i < PARTICLE_COUNT; i++) {
+    const i3 = i * 3;
+    lifetimes[i] -= speed;
+
+    if (lifetimes[i] <= 0) {
+      initParticle(i);
+      continue;
+    }
+
+    const t = lifetimes[i] / maxLifetimes[i];
+    const isBurst = particleType[i] === 1;
+
+    if (!isBurst) {
+      // Gentle pull toward center
+      const dx = -positions[i3];
+      const dz = -positions[i3 + 2];
+      const dist = Math.sqrt(dx * dx + dz * dz) + 0.1;
+      const pull = 0.00005 * dist;
+      velocities[i3] += (dx / dist) * pull;
+      velocities[i3 + 2] += (dz / dist) * pull;
+      // Y compression
+      velocities[i3 + 1] -= positions[i3 + 1] * 0.0003;
+    } else {
+      // Burst: slow down
+      velocities[i3] *= 0.97;
+      velocities[i3 + 1] *= 0.97;
+      velocities[i3 + 2] *= 0.97;
+    }
+
+    positions[i3] += velocities[i3] * speed;
+    positions[i3 + 1] += velocities[i3 + 1] * speed;
+    positions[i3 + 2] += velocities[i3 + 2] * speed;
+
+    // Color
+    const dist = Math.sqrt(positions[i3] ** 2 + positions[i3 + 1] ** 2 + positions[i3 + 2] ** 2);
+    let hue, sat, light, alpha;
+
+    if (isBurst) {
+      hue = 30 + (1 - t) * 300; // cycle through warm colors
+      sat = 95;
+      light = 55 + (1 - t) * 20;
+      alpha = t;
+      sizes[i] = (0.3 + Math.random() * 0.2) * (1.5 - t * 0.8);
+    } else {
+      hue = 200 + dist * 2.5 + time * 8;
+      sat = 70 + Math.sin(dist * 0.1 + time) * 20;
+      light = 45 + 20 * t;
+      alpha = t < 0.15 ? t / 0.15 : t;
+    }
+
+    const [r, g, b] = hsl2rgb(hue, sat, light);
+    colors[i3] = r * alpha;
+    colors[i3 + 1] = g * alpha;
+    colors[i3 + 2] = b * alpha;
+  }
+
+  // Connection lines (sample subset for perf)
+  let lineCount = 0;
+  const step = Math.max(1, Math.floor(PARTICLE_COUNT / 600));
+  outer:
+  for (let i = 0; i < PARTICLE_COUNT; i += step) {
+    if (particleType[i] === 1) continue;
+    const i3 = i * 3;
+    for (let j = i + step; j < PARTICLE_COUNT; j += step) {
+      if (particleType[j] === 1) continue;
+      const j3 = j * 3;
+      const dx = positions[i3] - positions[j3];
+      const dy = positions[i3+1] - positions[j3+1];
+      const dz = positions[i3+2] - positions[j3+2];
+      const d2 = dx*dx + dy*dy + dz*dz;
+      if (d2 < CONNECTION_DISTANCE * CONNECTION_DISTANCE) {
+        const li = lineCount * 6;
+        linePositions[li] = positions[i3];
+        linePositions[li+1] = positions[i3+1];
+        linePositions[li+2] = positions[i3+2];
+        linePositions[li+3] = positions[j3];
+        linePositions[li+4] = positions[j3+1];
+        linePositions[li+5] = positions[j3+2];
+        const fade = 1 - d2 / (CONNECTION_DISTANCE * CONNECTION_DISTANCE);
+        lineColors[li] = colors[i3] * fade;
+        lineColors[li+1] = colors[i3+1] * fade;
+        lineColors[li+2] = colors[i3+2] * fade;
+        lineColors[li+3] = colors[j3] * fade;
+        lineColors[li+4] = colors[j3+1] * fade;
+        lineColors[li+5] = colors[j3+2] * fade;
+        lineCount++;
+        if (lineCount >= MAX_LINES) break outer;
+      }
+    }
+  }
+  lineGeometry.setDrawRange(0, lineCount * 2);
+  lineGeometry.attributes.position.needsUpdate = true;
+  lineGeometry.attributes.color.needsUpdate = true;
+
+  // Core pulse
+  const pulse = 1 + Math.sin(time * 2) * 0.15;
+  core.scale.setScalar(pulse);
+  coreLight.intensity = 2 + Math.sin(time * 3) * 0.5;
+
+  // Dust rotation
+  dustCloud.rotation.y = time * 0.02;
+
+  geometry.attributes.position.needsUpdate = true;
+  geometry.attributes.color.needsUpdate = true;
+  geometry.attributes.size.needsUpdate = true;
+
+  controls.update();
+  composer.render();
+}
+
+animate();
+</script>
+</body>
+</html>
